@@ -1,4 +1,5 @@
-// ACI Baltic Proxy — v1.1: pointDirection-koodi luettelohakuun, gas-neutrality-ryhmä
+// ACI Baltic Proxy — v1.2: Svenska kraftnät (kontrollrummet) ja ENTSO-E Transparency
+// v1.1: pointDirection-koodi luettelohakuun, gas-neutrality-ryhmä
 // v1
 // Elering dashboard API (Viron sähkö ja kaasu) + ENTSOG Transparency
 // Platform (Suomen ja Baltian kaasun siirto). Molemmat ilman API-avainta.
@@ -9,6 +10,11 @@
 //   ?el_spec=1                          Eleringin OpenAPI-kuvaus (kokeilee tunnetut osoitteet)
 //   ?eg=<endpoint>&...                  ENTSOG: /api/v1/<endpoint>, parametrit sellaisinaan
 //   ?eg_points=<hakusana>               ENTSOG operatorPointDirections, suodatettu
+//   ?svk=v2/<polku>&...                 Svenska kraftnät kontrollrummet (ei avainta);
+//                                       hintakentät poistetaan (Nord Poolin data)
+//   ?et=1&documentType=..&...           ENTSO-E Transparency; vaatii Worker-salaisuuden
+//                                       ENTSOE_TOKEN. Token ei näy vastauksessa.
+//   ?et_eic=1                           tarjousalueiden EIC-koodit
 //
 // PERIAATE: välittäjä, ei tulkitsija. Parametreja ei nimetä uudelleen eikä
 // arvoja muokata. Kaksi tunnettua hiljaista vikaa tarkistetaan ja niistä
@@ -24,6 +30,17 @@ const CORS = {
 
 const ELERING = 'https://dashboard.elering.ee';
 const ENTSOG  = 'https://transparency.entsog.eu/api/v1';
+const SVK     = 'https://www.svk.se/services/controlroom';
+const ENTSOE  = 'https://web-api.tp.entsoe.eu/api';
+
+// Tarjousalueiden EIC-koodit (ENTSO-E Transparency, Area-koodisto).
+const EIC = {
+  FI: '10YFI-1--------U', EE: '10Y1001A1001A39I', LV: '10YLV-1001A00074',
+  LT: '10YLT-1001A0008Q', SE1: '10Y1001A1001A44P', SE2: '10Y1001A1001A45N',
+  SE3: '10Y1001A1001A46L', SE4: '10Y1001A1001A47J', NO4: '10YNO-4--------9',
+  DK1: '10YDK-1--------W', DK2: '10YDK-2--------M', PL: '10YPL-AREA-----S',
+  DE_LU: '10Y1001A1001A82H',
+};
 
 // Eleringin API-ryhmät (elering-py-kirjaston dokumentaation mukaan).
 // Polun ensimmäisen osan on oltava jokin näistä.
@@ -198,9 +215,95 @@ async function entsogPoints(url) {
               200, TTL_META);
 }
 
+// ── Svenska kraftnät ────────────────────────────────────────────────
+// Kontrollrummet-kartan näyttää myös spot-hinnat. Ne ovat Nord Poolin dataa,
+// jonka uudelleenjulkaisu vaatii luvan, ja tämä proxy on julkinen. Siksi
+// hinta-avaimet poistetaan rekursiivisesti ja poistetut polut listataan.
+// Hinnat haetaan ENTSO-E:stä (documentType=A44), jonka ehdot sallivat
+// uudelleenkäytön lähdemaininnalla.
+const PRICE_KEY = /price|pris|eur|spot/i;
+function stripPrices(o, path, removed) {
+  if (Array.isArray(o)) return o.map((v, i) => stripPrices(v, `${path}[${i}]`, removed));
+  if (o && typeof o === 'object') {
+    const out = {};
+    for (const [k, v] of Object.entries(o)) {
+      if (PRICE_KEY.test(k)) { removed.push(`${path}.${k}`); continue; }
+      out[k] = stripPrices(v, `${path}.${k}`, removed);
+    }
+    return out;
+  }
+  return o;
+}
+
+async function svk(url) {
+  const raw = (url.searchParams.get('svk') || '').replace(/^\/+/, '');
+  if (!/^v2\/[a-z0-9\/-]+$/i.test(raw) || raw.includes('..')) {
+    return json({ error: "svk: polun on oltava muotoa v2/<polku>, esim. v2/situation",
+                  examples: ['?svk=v2/situation&date=2026-11-30&biddingArea=SE4',
+                             '?svk=v2/production&date=2026-11-30&countryCode=SE'] }, 400);
+  }
+  if (PRICE_KEY.test(raw)) {
+    return json({ error: 'svk: hintareitit on suljettu (Nord Poolin data). Käytä ?et=1&documentType=A44.' }, 403);
+  }
+  const params = forwardParams(url, ['svk']);
+  const target = `${SVK}/${raw}${params.toString() ? '?' + qs(params) : ''}`;
+  let resp;
+  try { resp = await fetch(target, { headers: { 'Accept': 'application/json',
+                                                'User-Agent': 'ACI-Baltic-Proxy/1.2' } }); }
+  catch (e) { return json({ error: `fetch failed: ${e.message}`, upstream: target }, 502); }
+  const text = await resp.text();
+  if (!resp.ok) return json({ error: `upstream ${resp.status}`, upstream: target,
+                              preview: text.slice(0, 300) }, resp.status === 429 ? 429 : 502);
+  let data;
+  try { data = JSON.parse(text); }
+  catch { return json({ error: 'upstream ei palauttanut JSONia', upstream: target,
+                        preview: text.slice(0, 300) }, 502); }
+  const removed = [];
+  data = stripPrices(data, '$', removed);
+  const body = { upstream: target, fetched: new Date().toISOString(), data };
+  if (removed.length) body._removed_price_keys = removed.slice(0, 50).concat(
+    removed.length > 50 ? [`… ${removed.length - 50} lisää`] : []);
+  return json(body, 200, TTL_DATA);
+}
+
+// ── ENTSO-E Transparency ────────────────────────────────────────────
+// Vaatii ilmaisen tokenin (rekisteröinti transparency.entsoe.eu + pyyntö
+// Restful API -käytöstä). Token on Worker-salaisuus ENTSOE_TOKEN; sitä ei
+// koskaan palauteta, eikä sitä hyväksytä kyselyparametrina.
+async function entsoe(url, env) {
+  if (url.searchParams.has('securityToken')) {
+    return json({ error: 'et: tokenia ei anneta kyselyssä; se on Worker-salaisuus ENTSOE_TOKEN' }, 400);
+  }
+  if (!env || !env.ENTSOE_TOKEN) {
+    return json({ error: 'et: Worker-salaisuus ENTSOE_TOKEN puuttuu',
+                  hint: 'wrangler secret put ENTSOE_TOKEN (tai Cloudflare-hallinnan Variables and Secrets)' }, 503);
+  }
+  const params = forwardParams(url, ['et']);
+  if (!params.has('documentType')) {
+    return json({ error: 'et: documentType puuttuu (A11 rajasiirrot, A44 day-ahead-hinnat, A75 tuotanto lajeittain)',
+                  eic: '?et_eic=1' }, 400);
+  }
+  const shown = `${ENTSOE}?${qs(params)}`;
+  params.set('securityToken', env.ENTSOE_TOKEN);
+  let resp;
+  try { resp = await fetch(`${ENTSOE}?${qs(params)}`, { headers: { 'User-Agent': 'ACI-Baltic-Proxy/1.2' } }); }
+  catch (e) { return json({ error: `fetch failed: ${e.message}`, upstream: shown }, 502); }
+  const text = (await resp.text()).split(env.ENTSOE_TOKEN).join('***');
+  if (!resp.ok) return json({ error: `upstream ${resp.status}`, upstream: shown,
+                              preview: text.slice(0, 500) }, resp.status === 429 ? 429 : 502);
+  // ENTSO-E palauttaa XML:ää. Välitetään sellaisenaan JSON-kääreessä; jäsennys
+  // tehdään kuluttajan päässä. Tyhjä tulos tulee Acknowledgement-dokumenttina.
+  const warnings = text.includes('Acknowledgement_MarketDocument')
+    ? ['ENTSO-E palautti Acknowledgement-dokumentin: ei dataa tai virheellinen kysely (katso Reason)'] : [];
+  const body = { upstream: shown, fetched: new Date().toISOString(),
+                 source: 'ENTSO-E Transparency Platform', format: 'xml', data: text };
+  if (warnings.length) body._warnings = warnings;
+  return json(body, 200, TTL_DATA);
+}
+
 // ── reititys ────────────────────────────────────────────────────────
 export default {
-  async fetch(request) {
+  async fetch(request, env) {
     if (request.method === 'OPTIONS') return new Response(null, { headers: CORS });
     const url = new URL(request.url);
     const sp = url.searchParams;
@@ -208,6 +311,9 @@ export default {
     if (sp.has('el')) return elering(url);
     if (sp.has('eg_points')) return entsogPoints(url);
     if (sp.has('eg')) return entsog(url);
+    if (sp.has('svk')) return svk(url);
+    if (sp.has('et_eic')) return json({ source: 'ENTSO-E Area codes', eic: EIC }, 200, TTL_META);
+    if (sp.has('et')) return entsoe(url, env);
     return json({
       service: 'aci-baltic-proxy',
       note: 'Välittäjä, ei tulkitsija. Parametrit välitetään sellaisinaan.',
@@ -220,6 +326,16 @@ export default {
         data: '?eg=operationalDatas&pointDirection=<koodi>&indicator=Physical%20Flow&from=2026-11-01&to=2026-11-03&periodType=day&timezone=WET&limit=-1',
         points: '?eg_points=balticconnector  — pistetunnusten haku',
         traps: ['ilman limit-parametria 100 riviä', 'timezone luotettava vain WET', 'indicator on kirjainkoko-tarkka'],
+      },
+      svk: {
+        data: '?svk=v2/situation&date=2026-11-30&biddingArea=SE4',
+        note: 'hinta-avaimet poistetaan (Nord Poolin data); poistetut listataan _removed_price_keys',
+      },
+      entsoe: {
+        flows: '?et=1&documentType=A11&in_Domain=<EIC>&out_Domain=<EIC>&periodStart=202611010000&periodEnd=202611300000',
+        prices: '?et=1&documentType=A44&in_Domain=<EIC>&out_Domain=<EIC>&periodStart=..&periodEnd=..',
+        eic: '?et_eic=1',
+        note: 'vaatii Worker-salaisuuden ENTSOE_TOKEN; palauttaa XML:n JSON-kääreessä',
       },
     }, 200, TTL_META);
   },

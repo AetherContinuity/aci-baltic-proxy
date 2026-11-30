@@ -1,4 +1,5 @@
-// ACI Baltic Proxy — v1.1: pointDirection-koodi luettelohakuun, gas-neutrality-ryhmä
+// ACI Baltic Proxy — v1.2: Baltic Transparency Dashboard (?btd=)
+// v1.1: pointDirection-koodi luettelohakuun, gas-neutrality-ryhmä
 // v1
 // Elering dashboard API (Viron sähkö ja kaasu) + ENTSOG Transparency
 // Platform (Suomen ja Baltian kaasun siirto). Molemmat ilman API-avainta.
@@ -9,6 +10,8 @@
 //   ?el_spec=1                          Eleringin OpenAPI-kuvaus (kokeilee tunnetut osoitteet)
 //   ?eg=<endpoint>&...                  ENTSOG: /api/v1/<endpoint>, parametrit sellaisinaan
 //   ?eg_points=<hakusana>               ENTSOG operatorPointDirections, suodatettu
+//   ?btd=export&id=<raportti>&...       Baltic Transparency Dashboard (AST, Elering,
+//                                       Litgrid), tasehallinta; ei avainta
 //
 // PERIAATE: välittäjä, ei tulkitsija. Parametreja ei nimetä uudelleen eikä
 // arvoja muokata. Kaksi tunnettua hiljaista vikaa tarkistetaan ja niistä
@@ -24,6 +27,7 @@ const CORS = {
 
 const ELERING = 'https://dashboard.elering.ee';
 const ENTSOG  = 'https://transparency.entsog.eu/api/v1';
+const BTD     = 'https://api-baltic.transparency-dashboard.eu/api/v1';
 
 // Eleringin API-ryhmät (elering-py-kirjaston dokumentaation mukaan).
 // Polun ensimmäisen osan on oltava jokin näistä.
@@ -198,6 +202,32 @@ async function entsogPoints(url) {
               200, TTL_META);
 }
 
+// ── Baltic Transparency Dashboard ───────────────────────────────────
+// Baltian kantaverkkoyhtiöiden yhteinen tasehallinnan läpinäkyvyysalusta.
+// Polut baltic-py-kirjaston dokumentaation mukaan (ei BTD:n omaa kuvausta):
+// /export ja /export-multiple. start_date/end_date muodossa yyyy-MM-ddTHH:mm
+// ilman vyöhykettä, tulkitaan output_time_zone-parametrin mukaan.
+const BTD_PATHS = new Set(['export', 'export-multiple']);
+async function btd(url) {
+  const path = (url.searchParams.get('btd') || '').replace(/^\/+/, '');
+  if (!BTD_PATHS.has(path)) {
+    return json({ error: `btd: tuntematon polku '${path}'`, allowed: [...BTD_PATHS],
+                  example: '?btd=export&id=imbalance_prices&start_date=2026-11-01T00:00&end_date=2026-11-02T00:00&output_time_zone=UTC' }, 400);
+  }
+  const params = forwardParams(url, ['btd']);
+  const warnings = [];
+  for (const k of ['start_date', 'end_date']) {
+    const v = params.get(k);
+    if (v && /(Z|[+-]\d{2}:?\d{2})$/.test(v)) warnings.push(`${k}='${v}': BTD odottaa muotoa yyyy-MM-ddTHH:mm ilman vyöhykettä`);
+  }
+  if ((params.has('start_date') || params.has('end_date')) && !params.has('output_time_zone')) {
+    warnings.push('output_time_zone puuttuu: päivämäärien vyöhyke epäselvä (käytä UTC)');
+  }
+  const q = qs(params);
+  return upstream(`${BTD}/${path}${q ? '?' + q : ''}`, TTL_DATA, warnings,
+                  { source: 'Baltic Transparency Dashboard (AST, Elering, Litgrid)' });
+}
+
 // ── reititys ────────────────────────────────────────────────────────
 export default {
   async fetch(request) {
@@ -208,6 +238,7 @@ export default {
     if (sp.has('el')) return elering(url);
     if (sp.has('eg_points')) return entsogPoints(url);
     if (sp.has('eg')) return entsog(url);
+    if (sp.has('btd')) return btd(url);
     return json({
       service: 'aci-baltic-proxy',
       note: 'Välittäjä, ei tulkitsija. Parametrit välitetään sellaisinaan.',
@@ -215,6 +246,10 @@ export default {
         data: '?el=<ryhmä>/<polku>&start=2026-11-02T00:00:00Z&end=2026-11-03T00:00:00Z',
         spec: '?el_spec=1  — hae polut ensin, älä arvaa',
         groups: [...EL_GROUPS],
+      },
+      btd: {
+        data: '?btd=export&id=imbalance_prices&start_date=2026-11-01T00:00&end_date=2026-11-02T00:00&output_time_zone=UTC',
+        note: 'parametrien nimet baltic-py-kirjaston mukaan; tarkista ensimmäisellä haulla',
       },
       entsog: {
         data: '?eg=operationalDatas&pointDirection=<koodi>&indicator=Physical%20Flow&from=2026-11-01&to=2026-11-03&periodType=day&timezone=WET&limit=-1',

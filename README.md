@@ -15,6 +15,7 @@ not modified. Two known silent failure modes are detected and reported in
     ?el_spec=1                      Elering OpenAPI path list (tries known spec URLs)
     ?eg=<endpoint>&...              ENTSOG: /api/v1/<endpoint>
     ?eg_points=<term>               ENTSOG operatorPointDirections filtered by term
+    ?btd=export|export-multiple&... Baltic Transparency Dashboard (balancing; no key)
 
 Elering groups (first path segment): nps, system, balance, transmission,
 gas_system, gas_transmission, gas_trade, gas_balance, gas_border_trade,
@@ -42,6 +43,23 @@ urgentMarketMessages. Endpoint casing is normalised to the manual's spelling.
   Direction is from the operator's view: at a storage point `exit` = grid →
   storage (injection), `entry` = storage → grid (withdrawal).
 - Upstream errors (including 429) are returned as errors, never as empty data.
+
+## Baltic Transparency Dashboard (v1.2)
+
+`api-baltic.transparency-dashboard.eu/api/v1/` — the joint balancing transparency
+platform of AST, Elering and Litgrid. Paths `export` and `export-multiple`;
+parameters forwarded unchanged. Parameter names (`id`, `start_date`, `end_date`
+as `yyyy-MM-ddTHH:mm` without zone, `output_time_zone`) come from the baltic-py
+client docs, not from BTD's own API description — verify on the first live call.
+About 65 reports, e.g. `imbalance_prices`, `imbalance_volumes_v2`,
+`balancing_energy_prices`, `neutrality_component`, `mfrr_bid_prices`.
+
+Terms of use: the site shows no licence ("Privacy & legal notices" in the footer
+is plain text, checked 30.11.2026). Used as published transparency data with
+attribution to the Baltic TSOs; decision by Marko 30.11.2026.
+
+Known data issues (BTD notices): Estonian aFRR energy volumes/prices incomplete
+from 31.8.2026, affecting imbalance volumes and reference prices.
 
 ## Storage levels
 
